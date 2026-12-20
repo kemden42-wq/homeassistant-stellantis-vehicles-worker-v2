@@ -659,8 +659,14 @@ async def _open_login_page(url, state, timeout_page, process_id):
 
     page.on("framenavigated", lambda f: _on_url(state, f.url, "navigated"))
 
-    log_process(f"Navigating to login: {redact(url)}", process_id, True)
-    await page.goto(url, wait_until="domcontentloaded", timeout=timeout_page)
+    # Peugeot geeft op de directe authorize-URL een lege pagina / Access Denied.
+    # Daarom inloggen via de normale startpagina (LOGIN_ENTRY_URL), die zelf doorstuurt
+    # naar het juiste loginformulier. Na het inloggen gaat _login() met de sessie naar
+    # de OAuth-URL om de mymap://-code op te halen.
+    state["oauth_url"] = url
+    start = LOGIN_ENTRY_URL or url
+    log_process(f"Navigating to login: {redact(start)}", process_id, True)
+    await page.goto(start, wait_until="domcontentloaded", timeout=timeout_page)
     return context, page
 
 
@@ -864,6 +870,15 @@ async def _login(payload, process_id):
             last_consent_try = 0.0
             consent_tries = 0
             otp_reported = False
+            oauth_opened = not LOGIN_ENTRY_URL
+
+            async def open_oauth(reason):
+                log_process(f"Ingelogd ({reason}), OAuth-URL openen met sessie...", process_id, True)
+                try:
+                    await page.goto(state.get("oauth_url") or url, wait_until="domcontentloaded", timeout=timeout_page)
+                except Exception as e:
+                    # mymap:// kan Chrome niet openen; de code is dan al via de request-listener gevangen
+                    log_process(f"OAuth-navigatie: {str(e)[:120]}", process_id)
 
             while time.monotonic() < deadline:
                 if state.get("code") and time.monotonic() - state.get("code_ts", 0) > 2.0:
@@ -894,6 +909,14 @@ async def _login(payload, process_id):
                         await dump_debug(page, process_id, "consent page stuck", email)
                         raise Exception("Blijft hangen op de toestemmingspagina")
                     continue
+
+                if not oauth_opened and not probe.get("consent"):
+                    host = urlsplit(page.url).netloc.lower()
+                    on_login = await page.locator('input[type="password"] >> visible=true').count() > 0
+                    if ("services-store" in host and not on_login) or (not on_login and time.monotonic() - login_time > 15):
+                        oauth_opened = True
+                        await open_oauth(host or "timeout")
+                        continue
 
                 if probe.get("otp") and not otp_reported and time.monotonic() - login_time > 3:
                     otp_reported = True
@@ -1110,6 +1133,8 @@ async def debug_html(request: Request):
 #   3. Vul e-mail + wachtwoord in, wacht ~1 minuut, kopieer de code.
 #   4. Kies in HA "Gebruik de manuele methode" en plak de code (binnen ~1 minuut).
 # --------------------------------------------------------------------------- #
+
+LOGIN_ENTRY_URL = os.environ.get("LOGIN_ENTRY_URL", "https://services-store.peugeot.nl/login-redirect").strip()
 
 DEFAULT_OAUTH_URL = os.environ.get(
     "DEFAULT_OAUTH_URL",
